@@ -2,7 +2,8 @@
 # Кофеварка: реле всегда ON после старта (управление из HA), физ. кнопок нет
 # S2 — кнопка кофемолки: по времени ИЛИ по весу Timemore
 #
-# Подставьте IP/hostname Gaggiuino ниже. С Gaggiuino берётся только профиль и доза.
+# Подставьте IP Gaggiuino ниже. Имя хоста не резолвится: запрос сразу идёт на IPv4.
+# С Gaggiuino берётся только профиль и доза.
 # Целевой вес помола: recipe.coffeeIn (dose), не globalStopConditions.weight.
 # Остановка по весу: прирост на весах от момента старта (можно не тарить до 0).
 # Timemore Scale: переключатель «Timemore Scale». Пока он включён и весы подключены,
@@ -21,6 +22,8 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: Coffee
+  includes:
+    - gaggiuino_http.h
   on_boot:
     - priority: -100
       then:
@@ -33,6 +36,9 @@ esphome:
               id(grind_flow).publish_state(id(grind_rate_gps));
             if (!isnan(id(grind_last_error_g)))
               id(grind_error).publish_state(id(grind_last_error_g));
+  on_loop:
+    then:
+      - lambda: gag_http_poll();
 
 esp32:
   board: esp32dev
@@ -71,14 +77,6 @@ wifi:
     password: !secret web_server_password
 
 captive_portal:
-
-http_request:
-  # DNS/mDNS до недоступного хоста долго блокирует loop — поднимаем WDT на время запроса
-  timeout: 3s
-  watchdog_timeout: 30s
-  verify_ssl: false
-  # статус ~1 КБ, полный профиль с фазами легко больше 4 КБ
-  buffer_size_rx: 8192
 
 json:
 
@@ -251,6 +249,25 @@ globals:
     type: float
     restore_value: true
     initial_value: "0"
+  # средний поток этого помола: прирост веса за время от 30 % до 80 % цели.
+  # разгон, пики кадров и спад в конце в него не попадают
+  - id: grind_avg_rate
+    type: float
+    restore_value: false
+    initial_value: "0"
+  - id: grind_avg_t0_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: grind_avg_g0
+    type: float
+    restore_value: false
+    initial_value: "0"
+  # средний поток последнего обученного помола: по нему ручной Grind Stop Early переводится в секунды
+  - id: grind_ref_rate
+    type: float
+    restore_value: true
+    initial_value: "0"
   - id: grind_prev_g
     type: float
     restore_value: false
@@ -285,6 +302,25 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  # аварийный выход из помола: мотор глушим, упреждение не трогаем
+  - id: grind_skip_learn
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  # последний прирост, после которого вес вырос хотя бы на 0,2 г
+  - id: grind_stall_g
+    type: float
+    restore_value: false
+    initial_value: "0"
+  - id: grind_stall_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  # момент выключения мотора: обучение требует кадр весов строго позже него
+  - id: grind_cutoff_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
   # таймер простоя сам выключает реле — не останавливать скрипт из on_turn_off
   - id: coffee_idle_firing
     type: bool
@@ -335,6 +371,11 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: "0"
+  # прошлый запуск проверки рекламы: по разрыву видно, что loop блокировал HTTP
+  - id: decent_check_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
   - id: dot_cccd_handle
     type: uint16_t
     restore_value: false
@@ -379,6 +420,23 @@ number:
     step: 0.1
     mode: box
 
+  # Сколько граммов остаётся в жёлобе и высыпается, когда продуваешь кофемолку после помола.
+  # Через 3 с после остановки этих граммов на весах ещё нет. Если продуваешь всегда, задай их
+  # здесь, иначе недобор в этот момент примут за ошибку и помол начнёт перемалывать.
+  - platform: template
+    name: Grind Chute Retention
+    id: grind_chute_g
+    icon: mdi:tray-arrow-down
+    unit_of_measurement: g
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 3
+    step: 0.1
+    mode: box
+
   # Граммы упреждения на последнем измеренном потоке. После помола пересчитывается само.
   - platform: template
     name: Grind Stop Early
@@ -395,9 +453,10 @@ number:
     mode: box
     on_value:
       - lambda: |-
-          if (id(grind_rate_gps) < 0.4f)
+          float rate = id(grind_ref_rate);
+          if (rate < 0.4f)
             return;
-          float lead = x / id(grind_rate_gps);
+          float lead = x / rate;
           if (lead < 0.15f) lead = 0.15f;
           if (lead > 2.0f) lead = 2.0f;
           id(grind_lead_s) = lead;
@@ -890,6 +949,7 @@ script:
             lambda: |-
               return id(scale_weight).has_state() && fabsf(id(scale_weight).state) < 1.0f;
           timeout: 2.5s
+      # ноль уже подтверждён ожиданием выше; короткая пауза только чтобы дошёл следующий кадр
       - delay: 400ms
       - lambda: |-
           float w = id(scale_weight).has_state() ? id(scale_weight).state : -1.0f;
@@ -912,59 +972,57 @@ script:
   - id: gaggiuino_fetch_status_run
     mode: single
     then:
-      - http_request.get:
-          url: http://${gaggiuino_host}/api/system/status
-          capture_response: true
-          max_response_buffer_size: 4096
-          on_response:
-            then:
-              - if:
-                  condition:
-                    lambda: return response->status_code == 200;
-                  then:
-                    - lambda: |-
-                        JsonDocument doc;
-                        DeserializationError err = deserializeJson(doc, body);
-                        if (err || doc.isNull()) {
-                          ESP_LOGW("gaggiuino", "status parse failed: %s len=%u", err.c_str(),
-                                   (unsigned) body.size());
-                          return;
-                        }
-                        JsonObject obj = doc.is<JsonArray>() ? doc[0].as<JsonObject>() : doc.as<JsonObject>();
-                        // profileId бывает и числом, и строкой "7".
-                        // is<const char*>() для строки из JSON часто false, as<int>() тогда даёт 0.
-                        int pid = 0;
-                        JsonVariant pidv = obj["profileId"];
-                        if (!pidv.isNull()) {
-                          if (pidv.is<int>() || pidv.is<float>())
-                            pid = pidv.as<int>();
-                          const char *pids = pidv.as<const char *>();
-                          if (pid <= 0 && pids != nullptr && *pids != '\0')
-                            pid = atoi(pids);
-                        }
-                        if (pid > 0) {
-                          if (pid != id(gaggiuino_profile_id) || !id(profile_target_weight).has_state())
-                            id(need_profile_fetch) = true;
-                          id(gaggiuino_profile_id) = pid;
-                        } else {
-                          const char *raw = obj["profileId"].as<const char *>();
-                          ESP_LOGW("gaggiuino", "profileId unparsed: %s", raw != nullptr ? raw : "(null)");
-                        }
-                        if (!obj["profileName"].isNull()) {
-                          std::string pname = obj["profileName"].as<std::string>();
-                          if (!id(gaggiuino_profile_name).has_state() || id(gaggiuino_profile_name).state != pname)
-                            id(gaggiuino_profile_name).publish_state(pname);
-                        }
-                  else:
-                    - logger.log:
-                        level: WARN
-                        format: "Gaggiuino status HTTP %d"
-                        args: ["response->status_code"]
-          on_error:
-            then:
-              - logger.log:
-                  level: WARN
-                  format: "Gaggiuino status unreachable (${gaggiuino_host})"
+      # запрос не держит цикл: сокет неблокирующий, вес по BLE идёт своим ходом
+      - lambda: gag_http_start("http://${gaggiuino_host}/api/system/status");
+      - if:
+          condition:
+            lambda: return !gag_http_skipped();
+          then:
+            - wait_until:
+                condition:
+                  lambda: return gag_http_ready();
+                timeout: 6s
+            - lambda: |-
+                if (!gag_http_connected()) {
+                  ESP_LOGW("gaggiuino", "status unreachable (${gaggiuino_host})");
+                  return;
+                }
+                if (gag_http_status() != 200) {
+                  ESP_LOGW("gaggiuino", "status HTTP %d", gag_http_status());
+                  return;
+                }
+                JsonDocument doc;
+                DeserializationError err = deserializeJson(doc, gag_http_body_mut());
+                if (err || doc.isNull()) {
+                  ESP_LOGW("gaggiuino", "status parse failed: %s len=%u", err.c_str(),
+                           (unsigned) gag_http_len());
+                  return;
+                }
+                JsonObject obj = doc.is<JsonArray>() ? doc[0].as<JsonObject>() : doc.as<JsonObject>();
+                // profileId бывает и числом, и строкой "7".
+                // is<const char*>() для строки из JSON часто false, as<int>() тогда даёт 0.
+                int pid = 0;
+                JsonVariant pidv = obj["profileId"];
+                if (!pidv.isNull()) {
+                  if (pidv.is<int>() || pidv.is<float>())
+                    pid = pidv.as<int>();
+                  const char *pids = pidv.as<const char *>();
+                  if (pid <= 0 && pids != nullptr && *pids != '\0')
+                    pid = atoi(pids);
+                }
+                if (pid > 0) {
+                  if (pid != id(gaggiuino_profile_id) || !id(profile_target_weight).has_state())
+                    id(need_profile_fetch) = true;
+                  id(gaggiuino_profile_id) = pid;
+                } else {
+                  const char *raw = obj["profileId"].as<const char *>();
+                  ESP_LOGW("gaggiuino", "profileId unparsed: %s", raw != nullptr ? raw : "(null)");
+                }
+                if (!obj["profileName"].isNull()) {
+                  std::string pname = obj["profileName"].as<std::string>();
+                  if (!id(gaggiuino_profile_name).has_state() || id(gaggiuino_profile_name).state != pname)
+                    id(gaggiuino_profile_name).publish_state(pname);
+                }
       # профиль только после того, как статус уже записал id
       - if:
           condition:
@@ -981,70 +1039,68 @@ script:
               - switch.is_on: relay_coffee
               - lambda: return id(gaggiuino_profile_id) > 0;
           then:
-            - http_request.get:
-                url: !lambda |-
-                  return str_sprintf("http://${gaggiuino_host}/api/profile/%d", id(gaggiuino_profile_id));
-                capture_response: true
-                max_response_buffer_size: 16384
-                on_response:
-                  then:
-                    - if:
-                        condition:
-                          lambda: return response->status_code == 200;
-                        then:
-                          - lambda: |-
-                              JsonDocument doc;
-                              DeserializationError err = deserializeJson(doc, body);
-                              if (err) {
-                                // не сбрасываем need_profile_fetch — интервал повторит запрос
-                                ESP_LOGW("gaggiuino", "profile parse failed: %s len=%u", err.c_str(),
-                                         (unsigned) body.size());
-                                return;
-                              }
-                              id(need_profile_fetch) = false;
-                              id(gaggiuino_profile_id_fetched) = id(gaggiuino_profile_id);
-                              JsonObject root = doc.is<JsonArray>() && doc.size() > 0
-                                  ? doc[0].as<JsonObject>()
-                                  : doc.as<JsonObject>();
-                              auto as_float = [](JsonVariant v) -> float {
-                                if (v.isNull()) return NAN;
-                                if (v.is<const char *>()) {
-                                  const char *s = v.as<const char *>();
-                                  if (s == nullptr || *s == '\0') return NAN;
-                                  return strtof(s, nullptr);
-                                }
-                                return v.as<float>();
-                              };
-                              float target = NAN;
-                              if (root["recipe"].is<JsonObject>()) {
-                                JsonObject recipe = root["recipe"].as<JsonObject>();
-                                std::string recipe_dump;
-                                serializeJson(recipe, recipe_dump);
-                                ESP_LOGI("gaggiuino", "recipe=%s", recipe_dump.c_str());
-                                target = as_float(recipe["coffeeIn"]);
-                                if (isnan(target) || target <= 0.0f) target = as_float(recipe["dose"]);
-                                if (isnan(target) || target <= 0.0f) target = as_float(recipe["coffee"]);
-                                if (isnan(target) || target <= 0.0f) target = as_float(recipe["in"]);
-                              } else {
-                                ESP_LOGW("gaggiuino", "no recipe object in profile");
-                              }
-                              if (!isnan(target) && target > 0.0f) {
-                                id(profile_target_weight).publish_state(target);
-                                id(grind_target_g) = target;
-                                ESP_LOGI("gaggiuino", "dose=%.2fg", target);
-                              } else {
-                                ESP_LOGW("gaggiuino", "empty dose — set coffeeIn in Gaggiuino recipe");
-                              }
-                        else:
-                          - logger.log:
-                              level: WARN
-                              format: "Gaggiuino profile HTTP %d"
-                              args: [response->status_code]
-                on_error:
-                  then:
-                    - logger.log:
-                        level: WARN
-                        format: "Gaggiuino profile unreachable"
+            - lambda: |-
+                auto url = str_sprintf("http://${gaggiuino_host}/api/profile/%d", id(gaggiuino_profile_id));
+                gag_http_start(url.c_str());
+            - if:
+                condition:
+                  lambda: return !gag_http_skipped();
+                then:
+                  - wait_until:
+                      condition:
+                        lambda: return gag_http_ready();
+                      timeout: 6s
+                  - lambda: |-
+                      if (!gag_http_connected()) {
+                        ESP_LOGW("gaggiuino", "profile unreachable");
+                        return;
+                      }
+                      if (gag_http_status() != 200) {
+                        ESP_LOGW("gaggiuino", "profile HTTP %d", gag_http_status());
+                        return;
+                      }
+                      JsonDocument doc;
+                      DeserializationError err = deserializeJson(doc, gag_http_body_mut());
+                      if (err) {
+                        // не сбрасываем need_profile_fetch — интервал повторит запрос
+                        ESP_LOGW("gaggiuino", "profile parse failed: %s len=%u", err.c_str(),
+                                 (unsigned) gag_http_len());
+                        return;
+                      }
+                      id(need_profile_fetch) = false;
+                      id(gaggiuino_profile_id_fetched) = id(gaggiuino_profile_id);
+                      JsonObject root = doc.is<JsonArray>() && doc.size() > 0
+                          ? doc[0].as<JsonObject>()
+                          : doc.as<JsonObject>();
+                      auto as_float = [](JsonVariant v) -> float {
+                        if (v.isNull()) return NAN;
+                        if (v.is<const char *>()) {
+                          const char *s = v.as<const char *>();
+                          if (s == nullptr || *s == '\0') return NAN;
+                          return strtof(s, nullptr);
+                        }
+                        return v.as<float>();
+                      };
+                      float target = NAN;
+                      if (root["recipe"].is<JsonObject>()) {
+                        JsonObject recipe = root["recipe"].as<JsonObject>();
+                        std::string recipe_dump;
+                        serializeJson(recipe, recipe_dump);
+                        ESP_LOGI("gaggiuino", "recipe=%s", recipe_dump.c_str());
+                        target = as_float(recipe["coffeeIn"]);
+                        if (isnan(target) || target <= 0.0f) target = as_float(recipe["dose"]);
+                        if (isnan(target) || target <= 0.0f) target = as_float(recipe["coffee"]);
+                        if (isnan(target) || target <= 0.0f) target = as_float(recipe["in"]);
+                      } else {
+                        ESP_LOGW("gaggiuino", "no recipe object in profile");
+                      }
+                      if (!isnan(target) && target > 0.0f) {
+                        id(profile_target_weight).publish_state(target);
+                        id(grind_target_g) = target;
+                        ESP_LOGI("gaggiuino", "dose=%.2fg", target);
+                      } else {
+                        ESP_LOGW("gaggiuino", "empty dose — set coffeeIn in Gaggiuino recipe");
+                      }
           else:
             - if:
                 condition:
@@ -1135,11 +1191,17 @@ script:
                   return;
                 }
                 id(grind_stopping) = false;
+                id(grind_skip_learn) = false;
                 id(grind_start_weight) = w;
                 id(grind_prev_g) = 0.0f;
                 id(grind_prev_ms) = millis();
+                id(grind_stall_g) = 0.0f;
+                id(grind_stall_ms) = millis();
                 // поток прошлого помола не используем: он был завышен скачками по 0,1 г
                 id(grind_rate_gps) = 0.0f;
+                id(grind_avg_rate) = 0.0f;
+                id(grind_avg_t0_ms) = 0;
+                id(grind_avg_g0) = 0.0f;
                 id(dot_flow_gps) = 0.0f;
                 ESP_LOGI("grind", "start_weight=%.2f target=%.2f lead=%.2fs early=%.2fg",
                          id(grind_start_weight), id(grind_target_g), id(grind_lead_s),
@@ -1154,20 +1216,47 @@ script:
                   and:
                     - switch.is_on: relay_grinder
                     - lambda: |-
+                        if (id(grind_skip_learn))
+                          return false;
+                        float delta = NAN;
+                        if (id(scale_weight).has_state())
+                          delta = id(scale_weight).state - id(grind_start_weight);
+                        uint32_t now = millis();
+                        uint32_t age = id(dot_last_ms) == 0 ? 0 : now - id(dot_last_ms);
+                        // кадр старше 1 с или связь пропала: вес замер, дальше молоть нельзя
+                        if (!id(dot_connected).state || !id(scale_weight).has_state() ||
+                            id(dot_last_ms) == 0 || age > 1000) {
+                          ESP_LOGW("grind", "abort grind, scale lost connected=%d delta=%.2f age=%ums",
+                                   (int) id(dot_connected).state, delta, (unsigned) age);
+                          id(grind_skip_learn) = true;
+                          return false;
+                        }
+                        // снятая чашка уводит дельту в минус, иначе кофе сыплется на платформу
+                        if (delta < -1.0f) {
+                          ESP_LOGW("grind", "abort grind, cup gone delta=%.2f", delta);
+                          id(grind_skip_learn) = true;
+                          return false;
+                        }
+                        // 0,2 г за 5 с нет: зёрна кончились, затор в бункере или вес завис при живой связи
+                        if (delta >= id(grind_stall_g) + 0.2f) {
+                          id(grind_stall_g) = delta;
+                          id(grind_stall_ms) = now;
+                        } else if (now - id(grind_stall_ms) >= 5000) {
+                          ESP_LOGW("grind", "abort grind, stalled delta=%.2f", delta);
+                          id(grind_skip_learn) = true;
+                          return false;
+                        }
+                        // запас = средний поток × секунды упреждения; пока поток не набран — Grind Stop Early
                         float early = id(grind_stop_early).state;
                         if (isnan(early) || early < 0.0f)
                           early = 0.0f;
-                        float rate = id(grind_rate_gps);
                         float lead = id(grind_lead_s);
                         if (isnan(lead) || lead < 0.15f)
                           lead = 0.15f;
-                        // пока поток ещё не измерен, держим прошлый запас в граммах
-                        if (rate >= 0.4f)
-                          early = rate * lead;
-                        // при ~1,5 г/с нормальный запас около 0,8 г; выше 1,5 г не уходим
-                        if (early > 1.5f)
-                          early = 1.5f;
-                        float delta = id(scale_weight).state - id(grind_start_weight);
+                        if (id(grind_avg_rate) >= 0.4f)
+                          early = id(grind_avg_rate) * lead;
+                        if (early > 2.5f)
+                          early = 2.5f;
                         return !id(grind_stopping) && delta < (id(grind_target_g) - early);
                 then:
                   - delay: 50ms
@@ -1181,6 +1270,21 @@ script:
                       }
                       float delta = id(scale_weight).state - id(grind_start_weight);
                       uint32_t now = millis();
+                      // средний поток для остановки: от 30 % до 80 % цели, не короче 1 с
+                      float tgt = id(grind_target_g);
+                      if (id(grind_avg_t0_ms) == 0) {
+                        if (delta >= 0.3f * tgt) {
+                          id(grind_avg_t0_ms) = now;
+                          id(grind_avg_g0) = delta;
+                        }
+                      } else if (delta <= 0.8f * tgt) {
+                        float span = (now - id(grind_avg_t0_ms)) / 1000.0f;
+                        if (span >= 1.0f) {
+                          float avg = (delta - id(grind_avg_g0)) / span;
+                          if (avg >= 0.4f && avg <= 3.0f)
+                            id(grind_avg_rate) = avg;
+                        }
+                      }
                       // первый грамм — разгон, в запасной расчёт по весу не берём
                       if (delta <= 1.0f) {
                         id(grind_prev_g) = delta;
@@ -1207,53 +1311,97 @@ script:
                   # grind_stopping на время turn_off, иначе on_turn_off реле остановит этот же скрипт
                   # и поправка после оседания веса не посчитается
                   - lambda: |-
-                      id(grind_cutoff_g) = id(scale_weight).state - id(grind_start_weight);
+                      id(grind_cutoff_g) = id(scale_weight).has_state()
+                        ? id(scale_weight).state - id(grind_start_weight) : id(grind_cutoff_g);
+                      id(grind_cutoff_ms) = millis();
                       id(grind_stopping) = true;
                   - switch.turn_off: relay_grinder
                   - lambda: id(grind_stopping) = false;
                   - script.stop: grind_weight_watchdog
-                  - logger.log:
-                      format: "Grind motor off at %.2fg, flow %.2f g/s, lead %.2fs"
-                      args: ["id(grind_cutoff_g)", "id(grind_rate_gps)", "id(grind_lead_s)"]
-                  # зёрна ещё падают; чашку не снимать, иначе поправка испортится
-                  - delay: 2500ms
-                  - lambda: |-
-                      if (id(grind_stopping))
-                        return;
-                      float settled = id(scale_weight).state - id(grind_start_weight);
-                      float cutoff = id(grind_cutoff_g);
-                      float target = id(grind_target_g);
-                      float rate = id(grind_rate_gps);
-                      if (settled < cutoff - 1.5f) {
-                        ESP_LOGW("grind", "skip lead learn, cup moved settled=%.2f cutoff=%.2f", settled, cutoff);
-                        return;
-                      }
-                      if (!(rate >= 0.4f)) {
-                        ESP_LOGW("grind", "skip lead learn, flow=%.2f g/s", rate);
-                        return;
-                      }
-                      float error = settled - target;
-                      float lead = id(grind_lead_s);
-                      if (isnan(lead) || lead < 0.15f)
-                        lead = 0.5f;
-                      lead = lead + 0.5f * (error / rate);
-                      if (lead < 0.15f) lead = 0.15f;
-                      if (lead > 2.0f) lead = 2.0f;
-                      float grams = lead * rate;
-                      if (grams > 1.5f) {
-                        grams = 1.5f;
-                        lead = grams / rate;
-                      }
-                      id(grind_lead_s) = lead;
-                      id(grind_last_error_g) = error;
-                      id(grind_flow).publish_state(rate);
-                      id(grind_lead).publish_state(lead);
-                      id(grind_error).publish_state(error);
-                      ESP_LOGI("grind", "settled=%.2f target=%.2f error=%+.2f flow=%.2f lead=%.2fs early=%.2fg",
-                               settled, target, error, rate, lead, grams);
-                      auto call = id(grind_stop_early).make_call();
-                      call.set_value(grams);
-                      call.perform();
+                  - if:
+                      condition:
+                        lambda: return id(grind_skip_learn);
+                      then:
+                        - logger.log:
+                            format: "Grind aborted at %.2fg, lead not learned"
+                            args: ["id(grind_cutoff_g)"]
+                      else:
+                        - logger.log:
+                            format: "Grind motor off at %.2fg, flow %.2f g/s, lead %.2fs"
+                            args: ["id(grind_cutoff_g)", "id(grind_avg_rate)", "id(grind_lead_s)"]
+                        # жёлоб досыпает; чашку эти 3 с не снимать, иначе поправка испортится
+                        - delay: 3000ms
+                        - lambda: |-
+                            if (id(grind_stopping))
+                              return;
+                            float settled = id(scale_weight).state - id(grind_start_weight);
+                            float cutoff = id(grind_cutoff_g);
+                            float target = id(grind_target_g);
+                            float rate = id(grind_avg_rate);
+                            // кадр должен прийти уже после остановки и быть не старше 1 с
+                            uint32_t age = id(dot_last_ms) == 0 ? 0 : millis() - id(dot_last_ms);
+                            bool fresh = id(dot_connected).state && id(scale_weight).has_state() &&
+                                         id(dot_last_ms) != 0 && age <= 1000 &&
+                                         (int32_t) (id(dot_last_ms) - id(grind_cutoff_ms)) > 0;
+                            if (!fresh) {
+                              ESP_LOGW("grind", "skip lead learn, scale lost settled=%.2f age=%ums",
+                                       settled, (unsigned) age);
+                              return;
+                            }
+                            if (settled < cutoff - 1.5f || settled > cutoff + 3.5f) {
+                              ESP_LOGW("grind", "skip lead learn, scale disturbed settled=%.2f cutoff=%.2f", settled, cutoff);
+                              return;
+                            }
+                            // кофе, что застряло в жёлобе и высыплется при продувке, на весах ещё нет
+                            float kept = id(grind_chute_g).state;
+                            if (isnan(kept) || kept < 0.0f)
+                              kept = 0.0f;
+                            float error = settled + kept - target;
+                            id(grind_last_error_g) = error;
+                            id(grind_error).publish_state(error);
+                            // одно деление весов (0,1 г) — шум замера; устойчивый недобор в 0,2 г уже учим
+                            if (fabsf(error) < 0.1f) {
+                              ESP_LOGI("grind", "settled=%.2f kept=%.2f target=%.2f error=%+.2f within 0.1 g, lead unchanged",
+                                       settled, kept, target, error);
+                              return;
+                            }
+                            // поправка 0,6 ошибки, но не больше 0,6 г за помол
+                            float step = 0.6f * error;
+                            if (step > 0.6f) step = 0.6f;
+                            if (step < -0.6f) step = -0.6f;
+                            float lead = id(grind_lead_s);
+                            if (isnan(lead) || lead < 0.15f)
+                              lead = 0.5f;
+                            float grams;
+                            if (rate >= 0.4f) {
+                              // учимся в секундах по тому же среднему потоку, по которому остановились
+                              lead += step / rate;
+                              if (lead < 0.15f) lead = 0.15f;
+                              if (lead > 2.0f) lead = 2.0f;
+                              grams = lead * rate;
+                              if (grams > 2.5f) {
+                                grams = 2.5f;
+                                lead = grams / rate;
+                              }
+                              id(grind_ref_rate) = rate;
+                              id(grind_lead_s) = lead;
+                              id(grind_flow).publish_state(rate);
+                              id(grind_lead).publish_state(lead);
+                            } else {
+                              // средний поток не набран (короткий помол) — двигаем граммы напрямую
+                              grams = id(grind_stop_early).state;
+                              if (isnan(grams) || grams < 0.0f)
+                                grams = 1.0f;
+                              grams += step;
+                              if (grams < 0.0f) grams = 0.0f;
+                              if (grams > 2.5f) grams = 2.5f;
+                              ESP_LOGW("grind", "no average flow, learning grams only");
+                            }
+                            ESP_LOGI("grind", "settled=%.2f kept=%.2f target=%.2f error=%+.2f flow=%.2f lead=%.2fs early=%.2fg",
+                                     settled, kept, target, error, rate, lead, grams);
+                            auto call = id(grind_stop_early).make_call();
+                            call.set_value(grams);
+                            call.perform();
             - if:
                 condition:
                   lambda: return id(grind_stopping);
@@ -1310,8 +1458,19 @@ interval:
           auto *srv = id(decent_server);
           if (!srv->is_running())
             return;
-          bool live = id(dot_connected).state && id(dot_last_ms) != 0 &&
-                      millis() - id(dot_last_ms) < 3000;
+          uint32_t now = millis();
+          uint32_t gap = id(decent_check_ms) == 0 ? 1000 : now - id(decent_check_ms);
+          id(decent_check_ms) = now;
+          uint32_t age = id(dot_last_ms) == 0 ? 0 : now - id(dot_last_ms);
+          // Проверка сама опоздала: цикл только что стоял, кадры не разбирались.
+          // На этом проходе молчание не считаем обрывом. Настоящий обрыв виден
+          // на следующем пункте, уже без опоздания.
+          bool stalled = gap > 1500;
+          bool fresh = id(dot_last_ms) != 0 && age < 3000;
+          bool live = id(dot_connected).state && id(dot_last_ms) != 0 && (fresh || stalled);
+          if (stalled && !fresh && id(dot_connected).state)
+            ESP_LOGW("decent", "scale check late %ums, keep link age=%ums",
+                     (unsigned) gap, (unsigned) age);
           if (live && !id(decent_adv)) {
             esp32_ble::global_ble->advertising_start();
             id(decent_adv) = true;
@@ -1354,7 +1513,7 @@ interval:
           uint8_t n = srv->get_client_count();
           for (uint8_t i = 0; i < n; i++)
             esp_ble_gatts_send_indicate(srv->get_gatts_if(), clients[i], handle, sizeof(f), f, false);
-  # HTTP только если нужен профиль — иначе запрос к мёртвому хосту роняет Task WDT
+  # профиль и статус; сокет неблокирующий, рассылка веса не останавливается
   - interval: 10s
     then:
       - if:
