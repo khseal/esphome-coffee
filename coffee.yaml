@@ -1,5 +1,5 @@
 # Sonoff Dual R3 v1 (CSE7761)
-# Кофеварка: реле всегда ON после старта (управление из HA), физ. кнопок нет
+# Кофеварка: после перезагрузки реле выключено, включается из HA. Физ. кнопок нет
 # S2 — кнопка кофемолки: по времени ИЛИ по весу Timemore
 #
 # Подставьте IP Gaggiuino ниже. Имя хоста не резолвится: запрос сразу идёт на IPv4.
@@ -709,7 +709,7 @@ switch:
     id: relay_coffee
     icon: mdi:coffee-maker
     pin: GPIO27
-    restore_mode: ALWAYS_ON
+    restore_mode: ALWAYS_OFF
     on_turn_on:
       - script.execute: coffee_idle_timer
       - if:
@@ -1350,6 +1350,11 @@ script:
                             }
                             if (settled < cutoff - 1.5f || settled > cutoff + 3.5f) {
                               ESP_LOGW("grind", "skip lead learn, scale disturbed settled=%.2f cutoff=%.2f", settled, cutoff);
+                              return;
+                            }
+                            // короткий помол не учит упреждение: его ошибка портит следующий большой
+                            if (settled < 10.0f) {
+                              ESP_LOGI("grind", "skip lead learn, settled=%.2f under 10 g", settled);
                               return;
                             }
                             // кофе, что застряло в жёлобе и высыплется при продувке, на весах ещё нет
